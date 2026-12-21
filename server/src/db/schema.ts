@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
@@ -6,6 +7,12 @@ let dbInstance: DatabaseSync | null = null;
 export function getDb(dbPath?: string): DatabaseSync {
   if (dbInstance) return dbInstance;
   const resolved = dbPath || process.env.DB_PATH || path.resolve(process.cwd(), 'twiggy.db');
+  if (resolved !== ':memory:') {
+    const dir = path.dirname(resolved);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
   dbInstance = new DatabaseSync(resolved);
   dbInstance.exec('PRAGMA journal_mode = WAL;');
   dbInstance.exec('PRAGMA foreign_keys = ON;');
@@ -131,6 +138,16 @@ export function initSchema(db: DatabaseSync): void {
       dish_id TEXT NOT NULL REFERENCES dishes(id),
       quantity INTEGER NOT NULL CHECK(quantity > 0),
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+      session_id TEXT PRIMARY KEY,
+      messages_json TEXT NOT NULL DEFAULT '[]',
+      pending_confirmation_id TEXT,
+      requires_high_value_ack INTEGER NOT NULL DEFAULT 0,
+      high_value_prompted_once INTEGER NOT NULL DEFAULT 0,
+      last_restaurant_id TEXT,
+      updated_at TEXT NOT NULL
     );
   `);
 }

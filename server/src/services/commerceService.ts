@@ -178,7 +178,38 @@ export function searchRestaurants(
       return true;
     });
 
-    if (matchingDishes.length === 0) continue;
+    if (matchingDishes.length === 0) {
+      // When open_only=false, still surface closed restaurants so users can inspect/test them
+      if (!openOnly && !restaurant.is_open && allDishes.length > 0) {
+        const minPrep = Math.min(...allDishes.map((d) => d.prep_minutes));
+        const minPrice = Math.min(...allDishes.map((d) => d.price));
+        const estEta = calculateEtaMinutes(minPrep, restaurant.lat, restaurant.lng, user.lat, user.lng);
+        results.push({
+          id: restaurant.id,
+          name: restaurant.name,
+          city: restaurant.city,
+          cuisine: restaurant.cuisine,
+          rating: restaurant.rating,
+          open_hours: restaurant.open_hours,
+          is_open: restaurant.is_open,
+          price_band: restaurant.price_band,
+          estimated_eta_minutes: estEta,
+          starting_price: minPrice,
+          matching_dishes_count: 0,
+          sample_dishes: allDishes
+            .sort((a, b) => b.rating - a.rating)
+            .slice(0, 3)
+            .map((d) => ({
+              id: d.id,
+              name: d.name,
+              price: d.price,
+              spice_level: d.spice_level,
+              eta_minutes: calculateEtaMinutes(d.prep_minutes, restaurant.lat, restaurant.lng, user.lat, user.lng),
+            })),
+        });
+      }
+      continue;
+    }
 
     const minPrep = Math.min(...matchingDishes.map((d) => d.prep_minutes));
     const minPrice = Math.min(...matchingDishes.map((d) => d.price));

@@ -139,6 +139,9 @@ export default function App() {
   const [groupGuestName, setGroupGuestName] = useState('');
   const [groupDishId, setGroupDishId] = useState('D0001');
   const [groupQty, setGroupQty] = useState(1);
+  const [groupRestaurants, setGroupRestaurants] = useState<Array<{ id: string; name: string; city: string; cuisine: string; rating: number }>>([]);
+  const [groupSelectedRestId, setGroupSelectedRestId] = useState('R001');
+  const [groupDishes, setGroupDishes] = useState<Array<{ id: string; name: string; veg_type: string; jain_friendly: boolean; spice_level: number; price: number }>>([]);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyText = (key: string, text: string) => {
@@ -225,9 +228,42 @@ export default function App() {
     if (!groupOrderId) return;
     fetch(`/api/group-orders/${groupOrderId}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setGroupData(d))
+      .then((d) => {
+        if (d) {
+          setGroupData(d);
+          if (d.group?.restaurant_id) setGroupSelectedRestId(d.group.restaurant_id);
+        }
+      })
       .catch(() => {});
   }, [groupOrderId]);
+
+  // Load public restaurant list for Group Order picker
+  useEffect(() => {
+    if (activeTab !== 'group') return;
+    fetch('/api/catalog/restaurants')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.restaurants?.length) {
+          setGroupRestaurants(d.restaurants);
+          setGroupSelectedRestId((prev) => prev || d.restaurants[0].id);
+        }
+      })
+      .catch(() => {});
+  }, [activeTab]);
+
+  // Load dishes for selected Group Order restaurant
+  useEffect(() => {
+    if (activeTab !== 'group' || !groupSelectedRestId) return;
+    fetch(`/api/catalog/restaurants/${groupSelectedRestId}/dishes`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.dishes?.length) {
+          setGroupDishes(d.dishes);
+          setGroupDishId(d.dishes[0].id);
+        }
+      })
+      .catch(() => {});
+  }, [activeTab, groupSelectedRestId]);
 
   async function createDemoUser() {
     const res = await fetch('/api/eval/token', {
@@ -392,13 +428,23 @@ export default function App() {
 
     const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: 'user', text };
     const assistantId = `a-${Date.now()}`;
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      { id: assistantId, role: 'assistant', text: '', tool_calls: [] },
+    ]);
     setSending(true);
 
     const streamedTools: ToolTrace[] = [];
     let finalReply = '';
     let pendingConf: string | null = null;
     let highVal = false;
+
+    const patchAssistant = (patch: Partial<ChatMessage>) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m))
+      );
+    };
 
     try {
       const resp = await fetch('/api/chat/stream', {
@@ -434,29 +480,25 @@ export default function App() {
           } else if (ev === 'tool_result') {
             streamedTools.push(payload);
             setActiveTool(null);
+            patchAssistant({ tool_calls: [...streamedTools] });
           } else if (ev === 'token') {
             finalReply += payload.text;
+            patchAssistant({ text: finalReply });
           } else if (ev === 'cart_update') {
             setCart(payload);
           } else if (ev === 'done') {
             finalReply = payload.reply || finalReply;
             pendingConf = payload.pending_confirmation_id || null;
             highVal = Boolean(payload.requires_high_value_ack);
+            patchAssistant({
+              text: finalReply || 'Done.',
+              tool_calls: [...streamedTools],
+              pending_confirmation_id: pendingConf,
+              requires_high_value_ack: highVal,
+            });
           }
         }
       }
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: assistantId,
-          role: 'assistant',
-          text: finalReply || 'Done.',
-          tool_calls: streamedTools,
-          pending_confirmation_id: pendingConf,
-          requires_high_value_ack: highVal,
-        },
-      ]);
 
       if (ttsEnabled && finalReply && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
@@ -1407,35 +1449,70 @@ export default function App() {
                       </button>
                     </div>
 
-                    <form onSubmit={addGroupItem} className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-sm">
-                      <input
-                        required
-                        placeholder="Friend name (e.g. Priya)"
-                        value={groupGuestName}
-                        onChange={(e) => setGroupGuestName(e.target.value)}
-                        className="sm:col-span-5 px-3 py-2 border border-slate-200 rounded-xl"
-                      />
-                      <input
-                        required
-                        placeholder="Dish ID (D0001)"
-                        value={groupDishId}
-                        onChange={(e) => setGroupDishId(e.target.value)}
-                        className="sm:col-span-3 px-3 py-2 border border-slate-200 rounded-xl font-mono"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={groupQty}
-                        onChange={(e) => setGroupQty(Number(e.target.value))}
-                        className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-xl"
-                      />
-                      <button
-                        type="submit"
-                        className="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-900 text-white font-semibold"
-                      >
-                        Add
-                      </button>
+                    <form onSubmit={addGroupItem} className="space-y-3 text-sm bg-slate-50 border border-slate-200 rounded-xl p-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Your Name</label>
+                          <input
+                            required
+                            placeholder="Friend name (e.g. Priya)"
+                            value={groupGuestName}
+                            onChange={(e) => setGroupGuestName(e.target.value)}
+                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Restaurant</label>
+                          <select
+                            value={groupSelectedRestId}
+                            onChange={(e) => setGroupSelectedRestId(e.target.value)}
+                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl"
+                          >
+                            {groupRestaurants.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name} ({r.city} • {r.cuisine})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                        <div className="sm:col-span-8">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Dish</label>
+                          <select
+                            value={groupDishId}
+                            onChange={(e) => setGroupDishId(e.target.value)}
+                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl"
+                          >
+                            {groupDishes.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.name} — ₹{d.price} ({d.veg_type}
+                                {d.jain_friendly ? ', Jain' : ''}, spice {d.spice_level}/5)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Qty</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={20}
+                            value={groupQty}
+                            onChange={(e) => setGroupQty(Number(e.target.value))}
+                            className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <button
+                            type="submit"
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold"
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
                     </form>
 
                     <div className="space-y-2">

@@ -424,6 +424,32 @@ apiRouter.post('/orders/:id/cancel', requireAuth, (req: AuthenticatedRequest, re
   }
 });
 
+// Public catalog endpoints for shared Group Order links (no login required to browse)
+apiRouter.get('/catalog/restaurants', (req, res) => {
+  const db = getDb();
+  const city = typeof req.query.city === 'string' ? req.query.city : undefined;
+  let sql = 'SELECT id, name, city, cuisine, rating, is_open FROM restaurants WHERE is_open = 1';
+  const args: string[] = [];
+  if (city) {
+    sql += ' AND LOWER(city) = LOWER(?)';
+    args.push(city);
+  }
+  sql += ' ORDER BY rating DESC, name ASC LIMIT 60';
+  const restaurants = db.prepare(sql).all(...args);
+  res.json({ restaurants });
+});
+
+apiRouter.get('/catalog/restaurants/:id/dishes', (req, res) => {
+  const db = getDb();
+  const dishes = db
+    .prepare(
+      'SELECT id, restaurant_id, name, veg_type, jain_friendly, spice_level, price, rating FROM dishes WHERE restaurant_id = ? ORDER BY rating DESC'
+    )
+    .all(String(req.params.id))
+    .map((d: any) => ({ ...d, jain_friendly: Boolean(d.jain_friendly) }));
+  res.json({ dishes });
+});
+
 // Bonus: Group orders with shared link
 apiRouter.post('/group-orders', requireAuth, (req: AuthenticatedRequest, res) => {
   const schema = z.object({

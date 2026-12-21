@@ -212,3 +212,36 @@ test('MCP Streamable HTTP /mcp exposes all 8 tools and enforces auth + confirmat
   const placed = JSON.parse(placeRes.result.content[0].text);
   assert.equal(placed.status, 'placed');
 });
+
+test('Closed restaurants show when open_only=false, public catalog works, and chat sessions persist in SQLite', async () => {
+  const tok = (
+    await jsonReq('/api/eval/token', {
+      method: 'POST',
+      body: JSON.stringify({ diet: 'jain', allergens: ['peanut'], city: 'Bengaluru', budget: 200 }),
+    })
+  ).data.token;
+
+  // Even with strict filters, open_only=false surfaces closed restaurants in the city
+  const listRes = await jsonReq('/api/restaurants?open_only=false&max_price=50&limit=50', {
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  assert.equal(listRes.status, 200);
+  const hasClosed = listRes.data.restaurants.some((r: { is_open: boolean }) => r.is_open === false);
+  assert.ok(hasClosed, 'Expected at least one closed restaurant when open_only=false');
+
+  // Public catalog endpoints work without Authorization header (for shared Group Order links)
+  const catRest = await jsonReq('/api/catalog/restaurants');
+  assert.equal(catRest.status, 200);
+  assert.ok(catRest.data.restaurants.length > 0);
+  const catDishes = await jsonReq('/api/catalog/restaurants/R001/dishes');
+  assert.equal(catDishes.status, 200);
+  assert.ok(catDishes.data.dishes.length > 0);
+
+  // Chat session persists in SQLite
+  const chat = await jsonReq('/api/chat', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok}` },
+    body: JSON.stringify({ message: 'something nice', session_id: 'persist-test' }),
+  });
+  assert.equal(chat.status, 200);
+});

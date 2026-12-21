@@ -1,3 +1,4 @@
+import { getDb } from '../db/schema.js';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   addToCart,
@@ -36,6 +37,15 @@ export interface ChatStreamCallbacks {
   onToken?: (text: string) => void;
 }
 
+async function emitTokens(text: string, onToken?: (chunk: string) => void): Promise<void> {
+  if (!onToken || !text) return;
+  const parts = text.match(/(\S+\s*|\n+)/g) || [text];
+  for (const part of parts) {
+    onToken(part);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 interface SessionState {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   pending_confirmation_id: string | null;
@@ -44,25 +54,67 @@ interface SessionState {
   last_restaurant_id: string | null;
 }
 
-const sessions = new Map<string, SessionState>();
+interface SessionRow {
+  session_id: string;
+  messages_json: string;
+  pending_confirmation_id: string | null;
+  requires_high_value_ack: number;
+  high_value_prompted_once: number;
+  last_restaurant_id: string | null;
+}
 
-export function getSession(sessionId: string): SessionState {
-  let s = sessions.get(sessionId);
-  if (!s) {
-    s = {
+export function getSession(sessionId: string, dbOverride?: DatabaseSync): SessionState {
+  const db = dbOverride || getDb();
+  const row = db
+    .prepare('SELECT * FROM chat_sessions WHERE session_id = ?')
+    .get(sessionId) as unknown as SessionRow | undefined;
+  if (!row) {
+    const empty: SessionState = {
       messages: [],
       pending_confirmation_id: null,
       requires_high_value_ack: false,
       high_value_prompted_once: false,
       last_restaurant_id: null,
     };
-    sessions.set(sessionId, s);
+    saveSession(sessionId, empty, db);
+    return empty;
   }
-  return s;
+  return {
+    messages: JSON.parse(row.messages_json || '[]'),
+    pending_confirmation_id: row.pending_confirmation_id,
+    requires_high_value_ack: Boolean(row.requires_high_value_ack),
+    high_value_prompted_once: Boolean(row.high_value_prompted_once),
+    last_restaurant_id: row.last_restaurant_id,
+  };
 }
 
-export function clearSession(sessionId: string): void {
-  sessions.delete(sessionId);
+export function saveSession(sessionId: string, state: SessionState, dbOverride?: DatabaseSync): void {
+  const db = dbOverride || getDb();
+  const trimmedMessages = state.messages.slice(-30);
+  db.prepare(
+    `INSERT INTO chat_sessions (session_id, messages_json, pending_confirmation_id, requires_high_value_ack, high_value_prompted_once, last_restaurant_id, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       messages_json = excluded.messages_json,
+       pending_confirmation_id = excluded.pending_confirmation_id,
+       requires_high_value_ack = excluded.requires_high_value_ack,
+       high_value_prompted_once = excluded.high_value_prompted_once,
+       last_restaurant_id = excluded.last_restaurant_id,
+       updated_at = excluded.updated_at`
+  ).run(
+    sessionId,
+    JSON.stringify(trimmedMessages),
+    state.pending_confirmation_id,
+    state.requires_high_value_ack ? 1 : 0,
+    state.high_value_prompted_once ? 1 : 0,
+    state.last_restaurant_id,
+    new Date().toISOString()
+  );
+}
+
+export function clearSession(sessionId: string, dbOverride?: DatabaseSync): void {
+  const db = dbOverride || getDb();
+  db.prepare('DELETE FROM chat_sessions WHERE session_id = ?').run(sessionId);
 }
 
 function getTimeOfDayContext(): string {
@@ -351,6 +403,7 @@ async function runWithOpenAICompat(
   for (let step = 0; step < 8; step++) {
     const resp = await fetch(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
+      signal: AbortSignal.timeout(20000),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.apiKey}`,
@@ -386,7 +439,7 @@ async function runWithOpenAICompat(
 
     if (!msg.tool_calls || msg.tool_calls.length === 0) {
       const reply = msg.content || 'Done!';
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -475,7 +528,7 @@ async function runBuiltinAgent(
     if (session.requires_high_value_ack && !session.high_value_prompted_once) {
       session.high_value_prompted_once = true;
       const reply = `Just double-checking: this order exceeds **₹2,000**. Please reply **"yes, confirm"** once more to authorize and place order **${session.pending_confirmation_id}**.`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -495,7 +548,7 @@ async function runBuiltinAgent(
       session.requires_high_value_ack = false;
       session.high_value_prompted_once = false;
       const reply = `Order placed! **${order.id}** from **${order.restaurant_name}** for **₹${order.total}** (${order.status}). Estimated arrival in **${order.eta_minutes} mins**.`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -520,7 +573,7 @@ async function runBuiltinAgent(
 
     if (pastOrders.length === 0) {
       const reply = `You don't have any past orders yet, so let's start your first favorite! What cuisine or dish sounds good in **${user.city}**?`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -549,7 +602,7 @@ async function runBuiltinAgent(
       session.high_value_prompted_once = false;
       const summary = last.items.map((i) => `${i.quantity}× ${i.name}`).join(', ');
       const reply = `Loaded your usual from **${last.restaurant_name}** (${summary}). Total: **₹${preview.cart.total}**, ETA **${preview.cart.estimated_eta_minutes} mins**. Reply **"yes"** to place the order.`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -567,7 +620,7 @@ async function runBuiltinAgent(
     const reply = res.is_error
       ? `Sorry, ${(res.result as { message: string }).message}`
       : `Here is your latest order status:\n\`\`\`json\n${JSON.stringify(res.result, null, 2)}\n\`\`\``;
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -589,7 +642,7 @@ async function runBuiltinAgent(
         const reply = cRes.is_error
           ? (cRes.result as { message: string }).message
           : `Cancelled order **${cancellable.id}**.`;
-        callbacks?.onToken?.(reply);
+        await emitTokens(reply, callbacks?.onToken);
         return {
           reply,
           tool_calls: traces,
@@ -603,7 +656,7 @@ async function runBuiltinAgent(
       const reply = cRes.is_error
         ? (cRes.result as { message: string }).message
         : `Cancelled order **${match[0].toUpperCase()}**.`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -631,7 +684,7 @@ async function runBuiltinAgent(
       session.pending_confirmation_id = pData.confirmation_id || null;
       session.requires_high_value_ack = Boolean(pData.requires_high_value_confirmation);
       const reply = `Updated **${target.name}** to quantity **${nextQty}**. New total: **₹${pData.cart?.total}** (ETA ~${pData.cart?.estimated_eta_minutes} mins). Reply **"yes"** to place the order.`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -641,7 +694,7 @@ async function runBuiltinAgent(
       };
     }
     const reply = 'Your cart is currently empty — which dish would you like me to add two of?';
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -678,7 +731,7 @@ async function runBuiltinAgent(
         session.pending_confirmation_id = pData.confirmation_id || null;
         session.requires_high_value_ack = Boolean(pData.requires_high_value_confirmation);
         const reply = `Swapped **${cart.items[0].name}** for milder **${dishes[0].name}** (spice ${dishes[0].spice_level}/5, ₹${dishes[0].price}). New total: **₹${pData.cart?.total}**. Reply **"yes"** to place the order.`;
-        callbacks?.onToken?.(reply);
+        await emitTokens(reply, callbacks?.onToken);
         return {
           reply,
           tool_calls: traces,
@@ -698,7 +751,7 @@ async function runBuiltinAgent(
 
   if (isVague) {
     const reply = `I'd love to help! Given it's ${getTimeOfDayContext()} in **${user.city}**, what cuisine or dish are you in the mood for, and do you have a price/spice preference?`;
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -749,7 +802,7 @@ async function runBuiltinAgent(
 
   if (!chosenRest) {
     const reply = `I couldn't find any open restaurants in **${user.city}** matching those exact filters and your **${user.diet}** / allergen (**${user.allergens.join(', ') || 'none'}**) profile. Would you like to relax the budget or ETA?`;
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -790,7 +843,7 @@ async function runBuiltinAgent(
     if (blocked) {
       const alt = safeDishes[0];
       const reply = `I cannot add **${blocked.name}** because: ${blocked.safety_warnings.join(' ')}.${alt ? ` Instead, I can order **${alt.name}** (₹${alt.price}) from **${chosenRest.name}** — would you like that?` : ''}`;
-      callbacks?.onToken?.(reply);
+      await emitTokens(reply, callbacks?.onToken);
       return {
         reply,
         tool_calls: traces,
@@ -804,7 +857,7 @@ async function runBuiltinAgent(
 
   if (!chosenDish) {
     const reply = `No safe dishes at **${chosenRest.name}** matched your criteria. Want me to check another restaurant?`;
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -817,7 +870,7 @@ async function runBuiltinAgent(
   const addRes = invoke('add_to_cart', { dish_id: chosenDish.id, quantity });
   if (addRes.is_error) {
     const reply = `Could not add **${chosenDish.name}**: ${(addRes.result as { message: string }).message}`;
-    callbacks?.onToken?.(reply);
+    await emitTokens(reply, callbacks?.onToken);
     return {
       reply,
       tool_calls: traces,
@@ -848,7 +901,7 @@ async function runBuiltinAgent(
     reply += `\nReply **"yes"** to place this order, or ask to edit it.`;
   }
 
-  callbacks?.onToken?.(reply);
+  await emitTokens(reply, callbacks?.onToken);
   return {
     reply,
     tool_calls: traces,
@@ -865,7 +918,7 @@ export async function runGenieTurn(
   userMessage: string,
   callbacks?: ChatStreamCallbacks
 ): Promise<ChatTurnResult> {
-  const session = getSession(sessionId);
+  const session = getSession(sessionId, db);
   const config = getLlmConfig();
 
   let result: ChatTurnResult;
@@ -893,5 +946,6 @@ export async function runGenieTurn(
 
   session.messages.push({ role: 'user', content: userMessage });
   session.messages.push({ role: 'assistant', content: result.reply });
+  saveSession(sessionId, session, db);
   return result;
 }
