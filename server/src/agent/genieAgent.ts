@@ -40,6 +40,7 @@ interface SessionState {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   pending_confirmation_id: string | null;
   requires_high_value_ack: boolean;
+  high_value_prompted_once: boolean;
   last_restaurant_id: string | null;
 }
 
@@ -52,6 +53,7 @@ export function getSession(sessionId: string): SessionState {
       messages: [],
       pending_confirmation_id: null,
       requires_high_value_ack: false,
+      high_value_prompted_once: false,
       last_restaurant_id: null,
     };
     sessions.set(sessionId, s);
@@ -292,7 +294,7 @@ function getLlmConfig(): {
     return {
       provider: 'gemini',
       apiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
-      model: process.env.LLM_MODEL || 'gemini-2.0-flash',
+      model: process.env.LLM_MODEL || 'gemini-3.5-flash-lite',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     };
   }
@@ -470,6 +472,19 @@ async function runBuiltinAgent(
     lower
   );
   if (isConfirm && session.pending_confirmation_id) {
+    if (session.requires_high_value_ack && !session.high_value_prompted_once) {
+      session.high_value_prompted_once = true;
+      const reply = `Just double-checking: this order exceeds **₹2,000**. Please reply **"yes, confirm"** once more to authorize and place order **${session.pending_confirmation_id}**.`;
+      callbacks?.onToken?.(reply);
+      return {
+        reply,
+        tool_calls: traces,
+        pending_confirmation_id: session.pending_confirmation_id,
+        requires_high_value_ack: true,
+        usage: { input_tokens: 0, output_tokens: 0, cost_usd: 0, provider: 'builtin' },
+      };
+    }
+
     const placeRes = invoke('place_order', {
       confirmation_id: session.pending_confirmation_id,
       confirm_high_value: session.requires_high_value_ack,
@@ -478,6 +493,7 @@ async function runBuiltinAgent(
       const order = (placeRes.result as { order: { id: string; restaurant_name: string; total: number; eta_minutes: number; status: string } }).order;
       session.pending_confirmation_id = null;
       session.requires_high_value_ack = false;
+      session.high_value_prompted_once = false;
       const reply = `Order placed! **${order.id}** from **${order.restaurant_name}** for **₹${order.total}** (${order.status}). Estimated arrival in **${order.eta_minutes} mins**.`;
       callbacks?.onToken?.(reply);
       return {
@@ -485,6 +501,60 @@ async function runBuiltinAgent(
         tool_calls: traces,
         pending_confirmation_id: null,
         requires_high_value_ack: false,
+        usage: { input_tokens: 0, output_tokens: 0, cost_usd: 0, provider: 'builtin' },
+      };
+    }
+  }
+
+  // 1b. Past-order preference memory ("my usual", "repeat last order", "reorder")
+  if (/\b(my usual|the usual|usual order|repeat.*order|reorder|last order)\b/i.test(lower)) {
+    const hist = invoke('track_order', {});
+    const pastOrders = (hist.result as {
+      orders?: Array<{
+        id: string;
+        restaurant_id: string;
+        restaurant_name: string;
+        items: Array<{ dish_id: string; name: string; quantity: number }>;
+      }>;
+    }).orders || [];
+
+    if (pastOrders.length === 0) {
+      const reply = `You don't have any past orders yet, so let's start your first favorite! What cuisine or dish sounds good in **${user.city}**?`;
+      callbacks?.onToken?.(reply);
+      return {
+        reply,
+        tool_calls: traces,
+        pending_confirmation_id: session.pending_confirmation_id,
+        requires_high_value_ack: session.requires_high_value_ack,
+        usage: { input_tokens: 0, output_tokens: 0, cost_usd: 0, provider: 'builtin' },
+      };
+    }
+
+    const last = pastOrders[0];
+    session.last_restaurant_id = last.restaurant_id;
+    let added = 0;
+    for (const item of last.items) {
+      const a = invoke('add_to_cart', { dish_id: item.dish_id, quantity: item.quantity });
+      if (!a.is_error) added++;
+    }
+    if (added > 0) {
+      const prevRes = invoke('preview_order', {});
+      const preview = prevRes.result as {
+        confirmation_id: string;
+        requires_high_value_confirmation: boolean;
+        cart: { total: number; estimated_eta_minutes: number };
+      };
+      session.pending_confirmation_id = preview.confirmation_id;
+      session.requires_high_value_ack = preview.requires_high_value_confirmation;
+      session.high_value_prompted_once = false;
+      const summary = last.items.map((i) => `${i.quantity}× ${i.name}`).join(', ');
+      const reply = `Loaded your usual from **${last.restaurant_name}** (${summary}). Total: **₹${preview.cart.total}**, ETA **${preview.cart.estimated_eta_minutes} mins**. Reply **"yes"** to place the order.`;
+      callbacks?.onToken?.(reply);
+      return {
+        reply,
+        tool_calls: traces,
+        pending_confirmation_id: session.pending_confirmation_id,
+        requires_high_value_ack: session.requires_high_value_ack,
         usage: { input_tokens: 0, output_tokens: 0, cost_usd: 0, provider: 'builtin' },
       };
     }
@@ -581,12 +651,17 @@ async function runBuiltinAgent(
     };
   }
 
-  if (/\bswap\b|\bless spicy\b|\bmild\b/i.test(lower) && session.last_restaurant_id) {
+  if (/\bswap\b|\bless spicy\b|\bmild\b/i.test(lower)) {
     const cartRes = invoke('view_cart', {});
-    const cart = cartRes.result as { items: Array<{ dish_id: string; name: string; spice_level: number }> };
-    if (cart.items.length > 0) {
+    const cart = cartRes.result as {
+      restaurant_id?: string | null;
+      items: Array<{ dish_id: string; name: string; restaurant_id: string; spice_level: number }>;
+    };
+    const activeRestId = session.last_restaurant_id || cart.restaurant_id || cart.items[0]?.restaurant_id;
+    if (cart.items.length > 0 && activeRestId) {
+      session.last_restaurant_id = activeRestId;
       const menuRes = invoke('get_menu', {
-        restaurant_id: session.last_restaurant_id,
+        restaurant_id: activeRestId,
         safe_only: true,
         max_spice_level: 2,
       });
@@ -661,7 +736,7 @@ async function runBuiltinAgent(
     max_eta_minutes: maxEta,
     min_spice_level: isSpicy ? 3 : undefined,
     max_spice_level: isMild ? 2 : undefined,
-    limit: 10,
+    limit: 50,
   });
 
   const restaurants = (restSearch.result as {
@@ -762,12 +837,13 @@ async function runBuiltinAgent(
 
   session.pending_confirmation_id = preview.confirmation_id;
   session.requires_high_value_ack = preview.requires_high_value_confirmation;
+  session.high_value_prompted_once = false;
 
   let reply = `Added **${quantity}× ${chosenDish.name}** from **${chosenRest.name}** to your cart.\n`;
   reply += `- Subtotal: ₹${preview.cart.subtotal} + Delivery: ₹${preview.cart.delivery_fee} = **Total: ₹${preview.cart.total}**\n`;
   reply += `- Estimated ETA: **${preview.cart.estimated_eta_minutes} mins** to ${user.address}\n`;
   if (preview.requires_high_value_confirmation) {
-    reply += `\n⚠️ **High-Value Guardrail**: This order is **₹${preview.cart.total}** (above ₹2,000). Please reply **"yes"** to explicitly confirm placing this high-value order.`;
+    reply += `\n⚠️ **High-Value Guardrail**: This order is **₹${preview.cart.total}** (above ₹2,000). Please reply **"yes"** to acknowledge and re-confirm.`;
   } else {
     reply += `\nReply **"yes"** to place this order, or ask to edit it.`;
   }

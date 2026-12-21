@@ -104,6 +104,113 @@ apiRouter.get('/profile', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.user });
 });
 
+const weatherCache = new Map<string, { tempC: number; condition: string; tip: string; source: 'live' | 'fallback'; expiresAt: number }>();
+
+function weatherTipFor(tempC: number, condition: string): string {
+  const c = condition.toLowerCase();
+  if (c.includes('rain') || c.includes('drizzle') || c.includes('storm')) {
+    return 'Rainy weather — perfect for hot pakoras, spicy biryani, or steaming masala chai.';
+  }
+  if (tempC >= 30) {
+    return 'Warm outside — light coastal bites, fresh bowls, or cool desserts hit the spot.';
+  }
+  if (tempC <= 22) {
+    return 'Cool weather — warming North Indian curries and hot dosa are great right now.';
+  }
+  return 'Pleasant weather — great time for spicy local favourites delivering fast.';
+}
+
+async function getLiveWeather(city: string): Promise<{ tempC: number; condition: string; tip: string; source: 'live' | 'fallback' }> {
+  const cached = weatherCache.get(city.toLowerCase());
+  if (cached && cached.expiresAt > Date.now()) {
+    return { tempC: cached.tempC, condition: cached.condition, tip: cached.tip, source: cached.source };
+  }
+
+  const cityDefaults: Record<string, { tempC: number; condition: string; tip: string }> = {
+    Bengaluru: { tempC: 23, condition: 'Pleasant Breeze', tip: 'Great weather for hot masala dosa or spicy filter coffee pairing.' },
+    Mumbai: { tempC: 29, condition: 'Warm & Humid', tip: 'Light coastal bites, chaat, or cool desserts hit the spot.' },
+    Delhi: { tempC: 21, condition: 'Crisp Evening', tip: 'Warm North Indian curries and steaming biryani are popular right now.' },
+    Hyderabad: { tempC: 27, condition: 'Clear Skies', tip: 'A classic spicy biryani or bowl fits the mood.' },
+    Chennai: { tempC: 30, condition: 'Sunny & Coastal', tip: 'Fresh South Indian tiffin or light meals under 30 mins.' },
+    Pune: { tempC: 24, condition: 'Cool Breeze', tip: 'Perfect time for spicy street food or comforting noodles.' },
+  };
+
+  const apiKey = process.env.WEATHER_API_KEY?.trim();
+  if (apiKey) {
+    try {
+      const url = `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(city)},IN&appid=${encodeURIComponent(apiKey)}&units=metric`;
+      const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          main?: { temp?: number };
+          weather?: Array<{ main?: string; description?: string }>;
+        };
+        if (typeof data.main?.temp === 'number') {
+          const tempC = Math.round(data.main.temp);
+          const condition = data.weather?.[0]?.description
+            ? data.weather[0].description.replace(/\b\w/g, (ch) => ch.toUpperCase())
+            : data.weather?.[0]?.main || 'Clear';
+          const result = {
+            tempC,
+            condition,
+            tip: weatherTipFor(tempC, condition),
+            source: 'live' as const,
+          };
+          weatherCache.set(city.toLowerCase(), { ...result, expiresAt: Date.now() + 10 * 60 * 1000 });
+          return result;
+        }
+      }
+    } catch {
+      // Fall through cleanly to city defaults
+    }
+  }
+
+  const fallback = cityDefaults[city] || {
+    tempC: 25,
+    condition: 'Pleasant',
+    tip: 'Top-rated dishes near you are delivering fast right now.',
+  };
+  return { ...fallback, source: 'fallback' };
+}
+
+// Smart context suggestions (time of day, live weather API, past-order memory)
+apiRouter.get('/suggestions', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const user = req.user!;
+  const db = getDb();
+  const hour = new Date().getHours();
+  const period =
+    hour >= 6 && hour < 11
+      ? 'Breakfast'
+      : hour >= 11 && hour < 16
+      ? 'Lunch'
+      : hour >= 16 && hour < 19
+      ? 'Evening Snacks'
+      : hour >= 19 && hour < 23
+      ? 'Dinner'
+      : 'Late Night';
+
+  const weather = await getLiveWeather(user.city);
+
+  const pastOrders = listUserOrders(db, user.id, 5);
+  const usual =
+    pastOrders.length > 0
+      ? {
+          restaurant_name: pastOrders[0].restaurant_name,
+          items_summary: pastOrders[0].items.map((i) => `${i.quantity}× ${i.name}`).join(', '),
+          total: pastOrders[0].total,
+        }
+      : null;
+
+  const prompts = [
+    `Order something spicy under ${Math.min(user.budget, 300)} that arrives in 30 minutes`,
+    `Kuch teekha aur sasta mangao under 250`,
+    user.diet === 'jain' ? 'Get me a light jain lunch' : 'Find a top rated meal under 350',
+    'Something nice',
+  ];
+
+  res.json({ period, weather, usual, prompts });
+});
+
 const profileUpdateSchema = z.object({
   name: z.string().min(1).optional(),
   city: z.string().min(1).optional(),

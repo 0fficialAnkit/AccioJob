@@ -49,8 +49,32 @@ For local development with hot-reload:
 npm run dev
 ```
 
-### Optional LLM Configuration
-Copy `.env.example` to `.env` and set any one of `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`. When no key is set, Genie uses its built-in deterministic tool-calling router so the app and evals run out of the box.
+### Environment Variables (`.env`)
+Copy `.env.example` to `.env` (already git-ignored — **never commit `.env`**):
+```bash
+cp .env.example .env
+```
+Fill in your keys inside `.env`:
+- `GEMINI_API_KEY`: Your Google Gemini API key (uses `gemini-3.5-flash-lite` by default; override with `LLM_MODEL`).
+- `WEATHER_API_KEY`: Your [OpenWeatherMap](https://openweathermap.org/api) API key for live weather-aware suggestions in `GET /api/suggestions` (cached for 10 min per city; falls back to city defaults if left blank).
+- Optional alternative LLM keys (only one is needed): `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`.
+
+When no LLM key is set, Genie uses its built-in deterministic tool-calling router so the app and evals still run out of the box.
+
+## Deploying Securely on Render
+
+1. Push this repo to a **public GitHub repository** (verify `.env` is NOT committed via `git status`).
+2. On [Render](https://render.com), click **New + → Web Service** and connect your GitHub repo.
+3. Configure the service:
+   - **Runtime**: `Node` (or `Docker` using the included `Dockerfile`)
+   - **Build Command**: `npm install && npm --prefix client install && npm run build`
+   - **Start Command**: `npm start`
+4. Open the **Environment** tab in Render and add your secrets (never put them in code or Git):
+   - `GEMINI_API_KEY` = your Google Gemini API key
+   - `LLM_MODEL` = `gemini-3.5-flash-lite`
+   - `WEATHER_API_KEY` = your OpenWeatherMap API key
+   - `DB_PATH` = `./twiggy.db` (or mount a Render Persistent Disk at `/data` and set `DB_PATH=/data/twiggy.db` so data survives redeploys)
+5. Deploy! Render injects these variables at runtime only, keeping your API keys completely private and out of your public repo.
 
 ## Getting a Test Token for MCP Clients
 
