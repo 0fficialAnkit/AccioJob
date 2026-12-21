@@ -36,6 +36,8 @@ Twiggy Genie is a full-stack food delivery platform exposing a **Commerce API**,
 - **G3**: Live order status updates pushed via SSE (`/api/orders/stream`) into both Orders and Chat.
 - **Bonus**: Voice ordering (Web Speech API mic + optional TTS), Hinglish support, shared **Group Orders** (`/?group=GRP-...`) with public restaurant/dish picker, and **live OpenWeatherMap** weather + time-of-day suggestions.
 
+> **Browser Compatibility Tip:** For the best voice ordering experience, we recommend opening the web app in **Google Chrome** (or Microsoft Edge), which provide full native support for browser microphone speech recognition (Web Speech API). Some privacy-focused browsers restrict cloud speech recognition by default.
+
 ---
 
 ## Run Locally on Your Device
