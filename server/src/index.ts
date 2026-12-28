@@ -118,10 +118,17 @@ export function createApp(options: { startSimulator?: boolean } = {}) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const port = Number(process.env.PORT || 3001);
-  const app = createApp();
-  app.listen(port, () => {
-    console.log(`Twiggy Genie server running at http://localhost:${port}`);
-    console.log(`MCP endpoint available at http://localhost:${port}/mcp`);
-  });
+  // const port = Number(process.env.PORT || 3001);
+  // const app = createApp();
+  // app.listen(port, () => {
+  //   console.log(`Twiggy Genie server running at http://localhost:${port}`);
+  //   console.log(`MCP endpoint available at http://localhost:${port}/mcp`);
+  // });
+  const port = Number(process.env.PORT || 10000);
+
+const app = createApp();
+
+app.listen(port, "0.0.0.0", () => {
+  console.log(`Twiggy Genie running on port ${port}`);
+});
 }
