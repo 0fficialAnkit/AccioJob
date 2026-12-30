@@ -5,5 +5,5 @@ COPY client/package*.json ./client/
 RUN npm ci && npm --prefix client ci
 COPY . .
 RUN npm run build
-EXPOSE 3001
-CMD ["npm", "start"]
+EXPOSE 10000
+CMD ["node", "dist/server/src/index.js"]

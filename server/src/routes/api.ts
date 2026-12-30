@@ -175,40 +175,44 @@ async function getLiveWeather(city: string): Promise<{ tempC: number; condition:
 
 // Smart context suggestions (time of day, live weather API, past-order memory)
 apiRouter.get('/suggestions', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const user = req.user!;
-  const db = getDb();
-  const hour = new Date().getHours();
-  const period =
-    hour >= 6 && hour < 11
-      ? 'Breakfast'
-      : hour >= 11 && hour < 16
-      ? 'Lunch'
-      : hour >= 16 && hour < 19
-      ? 'Evening Snacks'
-      : hour >= 19 && hour < 23
-      ? 'Dinner'
-      : 'Late Night';
+  try {
+    const user = req.user!;
+    const db = getDb();
+    const hour = new Date().getHours();
+    const period =
+      hour >= 6 && hour < 11
+        ? 'Breakfast'
+        : hour >= 11 && hour < 16
+        ? 'Lunch'
+        : hour >= 16 && hour < 19
+        ? 'Evening Snacks'
+        : hour >= 19 && hour < 23
+        ? 'Dinner'
+        : 'Late Night';
 
-  const weather = await getLiveWeather(user.city);
+    const weather = await getLiveWeather(user.city);
 
-  const pastOrders = listUserOrders(db, user.id, 5);
-  const usual =
-    pastOrders.length > 0
-      ? {
-          restaurant_name: pastOrders[0].restaurant_name,
-          items_summary: pastOrders[0].items.map((i) => `${i.quantity}× ${i.name}`).join(', '),
-          total: pastOrders[0].total,
-        }
-      : null;
+    const pastOrders = listUserOrders(db, user.id, 5);
+    const usual =
+      pastOrders.length > 0
+        ? {
+            restaurant_name: pastOrders[0].restaurant_name,
+            items_summary: pastOrders[0].items.map((i) => `${i.quantity}× ${i.name}`).join(', '),
+            total: pastOrders[0].total,
+          }
+        : null;
 
-  const prompts = [
-    `Order something spicy under ${Math.min(user.budget, 300)} that arrives in 30 minutes`,
-    `Kuch teekha aur sasta mangao under 250`,
-    user.diet === 'jain' ? 'Get me a light jain lunch' : 'Find a top rated meal under 350',
-    'Something nice',
-  ];
+    const prompts = [
+      `Order something spicy under ${Math.min(user.budget, 300)} that arrives in 30 minutes`,
+      `Kuch teekha aur sasta mangao under 250`,
+      user.diet === 'jain' ? 'Get me a light jain lunch' : 'Find a top rated meal under 350',
+      'Something nice',
+    ];
 
-  res.json({ period, weather, usual, prompts });
+    res.json({ period, weather, usual, prompts });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load suggestions' });
+  }
 });
 
 const profileUpdateSchema = z.object({

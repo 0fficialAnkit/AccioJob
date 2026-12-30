@@ -10,7 +10,7 @@ import { handleMcpRequest } from './mcp/mcpServer.js';
 import { requireAuth, type AuthenticatedRequest } from './middleware/auth.js';
 import { clearSession, runGenieTurn } from './agent/genieAgent.js';
 import { viewCart } from './services/commerceService.js';
-import { startOrderSimulator } from './services/orderSimulator.js';
+import { startOrderSimulator, stopOrderSimulator } from './services/orderSimulator.js';
 
 export function createApp(options: { startSimulator?: boolean } = {}) {
   const db = getDb();
@@ -78,10 +78,16 @@ export function createApp(options: { startSimulator?: boolean } = {}) {
       res.status(400).json({ error: 'message is required' });
       return;
     }
-    const sid = session_id || req.user!.id;
-    const result = await runGenieTurn(db, req.user!, sid, message);
-    const cart = viewCart(db, req.user!);
-    res.json({ ...result, cart });
+    try {
+      const sid = session_id || req.user!.id;
+      const result = await runGenieTurn(db, req.user!, sid, message);
+      const cart = viewCart(db, req.user!);
+      res.json({ ...result, cart });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Chat failed',
+      });
+    }
   });
 
   app.post('/api/chat/reset', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -114,21 +120,40 @@ export function createApp(options: { startSimulator?: boolean } = {}) {
     });
   }
 
+  // Global error handler so unexpected errors never crash the process into a 502
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Internal server error',
+      });
+    }
+  });
+
   return app;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  // const port = Number(process.env.PORT || 3001);
-  // const app = createApp();
-  // app.listen(port, () => {
-  //   console.log(`Twiggy Genie server running at http://localhost:${port}`);
-  //   console.log(`MCP endpoint available at http://localhost:${port}/mcp`);
-  // });
   const port = Number(process.env.PORT || 10000);
+  const app = createApp();
 
-const app = createApp();
+  const httpServer = app.listen(port, '0.0.0.0', () => {
+    console.log(`Twiggy Genie running on port ${port}`);
+  });
 
-app.listen(port, "0.0.0.0", () => {
-  console.log(`Twiggy Genie running on port ${port}`);
-});
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    stopOrderSimulator();
+    httpServer.close(() => {
+      try {
+        getDb().close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
